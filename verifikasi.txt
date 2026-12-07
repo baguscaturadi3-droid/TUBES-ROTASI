@@ -1,0 +1,9 @@
+(a) Konstanta waktu mekanik motor = 4.67 ms  (datasheet: 4.67 ms)
+(b) Konvergensi dt (Cakram, 12 V, t = 1 s): dt, galat |w_RK4 - w_analitik|
+    dt = 0.1     galat = 1.154e-03
+    dt = 0.05    galat = 6.694e-05  rasio 17.2
+    dt = 0.025   galat = 4.032e-06  rasio 16.6
+    dt = 0.0125  galat = 2.473e-07  rasio 16.3
+    (RK4 orde-4: rasio galat mendekati 16 saat dt dibagi dua)
+(c) Energi (Cakram, 12 V, 6 s): masuk = 275.382 J; rugi tembaga = 135.925 J; rugi gesekan = 4.2503 J; Ek total = 135.558 J; selisih = -3.52e-01 J (0.1278%)
+(d) L/R = 0.276 ms  vs  tau = 0.563 s  -> induktansi diabaikan
