@@ -1,0 +1,297 @@
+from collections import deque
+from matplotlib.animation import FuncAnimation
+from matplotlib.patches import Circle, Wedge
+import matplotlib.pyplot as plt
+from matplotlib.widgets import Button, RadioButtons, Slider, TextBox
+import numpy as np
+
+# ================= PARAMETER AWAL =================
+state = {
+    "geometri": "disk",  # "disk" (I = 1/2 m R^2) atau "rim" (I = m R^2)
+    "m": 10.0,  # kg
+    "R": 0.4,  # m
+    "tau_motor": 5.0,  # N.m
+    "tau_beban": 0.0,  # N.m
+    "tau_rem": 20.0,  # N.m
+    "b": 0.1,  # N.m.s/rad
+    "fase": "CHARGING",  # "CHARGING", "COASTING", "REM"
+    "w": 0.0,  # kecepatan sudut (rad/s)
+    "th": 0.0,  # posisi sudut (rad)
+    "t": 0.0,  # waktu (s)
+}
+
+dt = 0.002  # langkah RK4 (s)
+substeps = 25  # 25 * 0.002 = 0.05 s per frame (20 FPS)
+max_hist = 600  # menyimpan riwayat 30 detik terakhir di grafik
+
+T_hist = deque([0.0], maxlen=max_hist)
+RPM_hist = deque([0.0], maxlen=max_hist)
+E_hist = deque([0.0], maxlen=max_hist)
+
+def get_I():
+  faktor = 0.5 if state["geometri"] == "disk" else 1.0
+  return faktor * state["m"] * (state["R"] ** 2)
+
+def alpha(w, tm, tl, I):
+  return (tm - tl * np.tanh(w / 0.5) - state["b"] * w) / I
+
+def rk4_step(w, tm, tl, I):
+  k1 = alpha(w, tm, tl, I)
+  k2 = alpha(w + dt * k1 / 2, tm, tl, I)
+  k3 = alpha(w + dt * k2 / 2, tm, tl, I)
+  k4 = alpha(w + dt * k3, tm, tl, I)
+  return w + dt * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+
+# ---------- siapkan tata letak gambar & panel kontrol ----------
+fig = plt.figure(figsize=(12, 7.5))
+fig.canvas.manager.set_window_title("Simulasi Flywheel Interaktif (RK4)")
+
+# Area Kiri Atas: Roda Flywheel
+ax0 = fig.add_axes([0.03, 0.36, 0.38, 0.54])
+ax0.set_aspect("equal")
+ax0.axis("off")
+ax0.set_xlim(-1.4, 1.4)
+ax0.set_ylim(-1.4, 1.4)
+
+# Area Kanan Atas: Grafik RPM & Energi
+ax1 = fig.add_axes([0.50, 0.65, 0.46, 0.25])
+ax2 = fig.add_axes([0.50, 0.36, 0.46, 0.25])
+
+patch_disk = Circle((0, 0), 1, fc="#c9d1da", ec="k", lw=2, visible=True)
+patch_rim = Wedge(
+    (0, 0), 1, 0, 360, width=0.18, fc="#c9d1da", ec="k", lw=2, visible=False
+)
+ax0.add_patch(patch_disk)
+ax0.add_patch(patch_rim)
+
+spokes = [ax0.plot([], [], "k-", lw=3)[0] for _ in range(6)]
+(marker,) = ax0.plot([], [], "o-", color="#d9582b", lw=5, ms=10)
+ax0.plot(0, 0, "ko", ms=8)
+
+info = ax0.text(0, -1.28, "", ha="center", fontsize=10.5)
+fasetxt = ax0.text(
+    0, 1.25, "CHARGING (motor ON)", ha="center", fontsize=11.5, weight="bold"
+)
+title_txt = fig.suptitle(
+    f"Simulasi Flywheel Interaktif ({state['geometri']}),  I = {get_I():.3f}"
+    " kg.m²",
+    fontsize=13,
+    weight="bold",
+)
+
+ax1.set_ylabel("RPM")
+ax1.grid(alpha=0.3)
+ax2.set_ylabel("Ek (J)")
+ax2.set_xlabel("t (s)")
+ax2.grid(alpha=0.3)
+(l1,) = ax1.plot([], [], color="#2b7bd6", lw=2)
+(l2,) = ax2.plot([], [], color="#d9582b", lw=2)
+
+# ================= WIDGET SLIDER + KOTAK KETIK ANGKA =================
+bg_ctrl = "#f4f6f9"
+param_defs = [
+    ("m", "Massa m (kg)", 0.1, 100.0, 0.24),
+    ("R", "Jari-jari R (m)", 0.05, 2.0, 0.195),
+    ("tau_motor", "Torsi Motor (N·m)", 0.0, 50.0, 0.15),
+    ("tau_beban", "Torsi Beban (N·m)", 0.0, 30.0, 0.105),
+    ("b", "Gesekan b", 0.0, 2.0, 0.06),
+]
+
+sliders = {}
+textboxes = {}
+is_updating = False  # Mencegah loop rekursif saat sinkronisasi slider <-> textbox
+
+def apply_new_values():
+  I_lama = get_I()
+  state["m"] = max(0.01, float(sliders["m"].val))
+  state["R"] = max(0.01, float(sliders["R"].val))
+  state["tau_motor"] = max(0.0, float(sliders["tau_motor"].val))
+  state["tau_beban"] = max(0.0, float(sliders["tau_beban"].val))
+  state["b"] = max(0.0, float(sliders["b"].val))
+  I_baru = get_I()
+
+  if I_baru > 0:
+    state["w"] *= I_lama / I_baru
+  title_txt.set_text(
+      f"Simulasi Flywheel Interaktif ({state['geometri']}),  I = {I_baru:.3f}"
+      " kg.m²"
+  )
+
+for key, label, vmin, vmax, ypos in param_defs:
+  # Slider di kiri
+  ax_s = fig.add_axes([0.13, ypos, 0.25, 0.025], facecolor=bg_ctrl)
+  sl = Slider(ax_s, label, vmin, vmax, valinit=state[key])
+  sl.valtext.set_visible(False)  # Sembunyikan teks bawaan slider agar tidak dobel
+  sliders[key] = sl
+
+  # Kotak ketik angka (TextBox) di sebelah kanan slider
+  ax_tb = fig.add_axes([0.39, ypos - 0.003, 0.075, 0.032])
+  tb = TextBox(ax_tb, "", initial=f"{state[key]:g}")
+  textboxes[key] = tb
+
+  def make_slider_cb(k):
+    def on_slide(val):
+      global is_updating
+      if is_updating:
+        return
+      is_updating = True
+      textboxes[k].set_val(f"{val:.3g}")
+      apply_new_values()
+      is_updating = False
+
+    return on_slide
+
+  def make_textbox_cb(k, lo, hi):
+    def on_submit(text):
+      global is_updating
+      if is_updating:
+        return
+      try:
+        val = float(text.replace(",", "."))
+        is_updating = True
+        # Jika angka diketik di luar rentang awal slider, rentang slider otomatis menyesuaikan
+        if val < sliders[k].valmin:
+          sliders[k].valmin = val
+          sliders[k].ax.set_xlim(val, sliders[k].valmax)
+        if val > sliders[k].valmax:
+          sliders[k].valmax = val
+          sliders[k].ax.set_xlim(sliders[k].valmin, val)
+        sliders[k].set_val(val)
+        apply_new_values()
+      except ValueError:
+        # Kembalikan ke nilai valid terakhir jika input bukan angka
+        textboxes[k].set_val(f"{state[k]:g}")
+      finally:
+        is_updating = False
+
+    return on_submit
+
+  sl.on_changed(make_slider_cb(key))
+  tb.on_submit(make_textbox_cb(key, vmin, vmax))
+
+# Radio Button Geometri
+ax_rad = fig.add_axes([0.52, 0.10, 0.14, 0.15], facecolor=bg_ctrl)
+ax_rad.set_title("Geometri", fontsize=9.5, weight="bold")
+radio_geo = RadioButtons(ax_rad, ("disk", "rim"))
+
+# Tombol Kontrol Fase & Reset
+ax_btn_chg = fig.add_axes([0.70, 0.19, 0.12, 0.05])
+btn_chg = Button(
+    ax_btn_chg, "CHARGING", color="#a8e6cf", hovercolor="#88d8b0"
+)
+
+ax_btn_cst = fig.add_axes([0.84, 0.19, 0.12, 0.05])
+btn_cst = Button(
+    ax_btn_cst, "COASTING", color="#ffd3b6", hovercolor="#ffaaa5"
+)
+
+ax_btn_rem = fig.add_axes([0.70, 0.11, 0.12, 0.05])
+btn_rem = Button(
+    ax_btn_rem, "REM DARURAT", color="#ff8b94", hovercolor="#ff6b6b"
+)
+
+ax_btn_rst = fig.add_axes([0.84, 0.11, 0.12, 0.05])
+btn_rst = Button(ax_btn_rst, "RESET", color="#dcedc1", hovercolor="#b5e7a0")
+
+def change_geo(label):
+  I_lama = get_I()
+  state["geometri"] = label
+  I_baru = get_I()
+
+  if I_baru > 0:
+    state["w"] *= I_lama / I_baru
+
+  patch_disk.set_visible(label == "disk")
+  patch_rim.set_visible(label == "rim")
+  title_txt.set_text(
+      f"Simulasi Flywheel Interaktif ({label}),  I = {I_baru:.3f} kg.m²"
+  )
+
+radio_geo.on_clicked(change_geo)
+
+def set_charging(event):
+  state["fase"] = "CHARGING"
+  fasetxt.set_text("CHARGING (motor ON)")
+  fasetxt.set_color("#1b7a43")
+
+def set_coasting(event):
+  state["fase"] = "COASTING"
+  fasetxt.set_text("COASTING (motor lepas)")
+  fasetxt.set_color("#b35900")
+
+def set_rem(event):
+  state["fase"] = "REM"
+  fasetxt.set_text("REM DARURAT")
+  fasetxt.set_color("#c0392b")
+
+def reset_sim(event):
+  state["w"] = 0.0
+  state["th"] = 0.0
+  state["t"] = 0.0
+  set_charging(None)
+  T_hist.clear()
+  RPM_hist.clear()
+  E_hist.clear()
+  T_hist.append(0.0)
+  RPM_hist.append(0.0)
+  E_hist.append(0.0)
+
+btn_chg.on_clicked(set_charging)
+btn_cst.on_clicked(set_coasting)
+btn_rem.on_clicked(set_rem)
+btn_rst.on_clicked(reset_sim)
+
+# ================= LOOP ANIMASI REAL-TIME =================
+def update(frame):
+  I = get_I()
+
+  if state["fase"] == "CHARGING":
+    tm, tl = state["tau_motor"], state["tau_beban"]
+  elif state["fase"] == "COASTING":
+    tm, tl = 0.0, state["tau_beban"]
+  else:  # REM
+    tm, tl = 0.0, state["tau_rem"]
+
+  for _ in range(substeps):
+    state["w"] = rk4_step(state["w"], tm, tl, I)
+    if state["fase"] == "REM" and abs(state["w"]) < 0.02:
+      state["w"] = 0.0
+    state["w"] = max(0.0, state["w"])
+    state["th"] = (state["th"] + state["w"] * dt) % (2 * np.pi)
+    state["t"] += dt
+
+  rpm = state["w"] * 60 / (2 * np.pi)
+  E = 0.5 * I * (state["w"] ** 2)
+
+  T_hist.append(state["t"])
+  RPM_hist.append(rpm)
+  E_hist.append(E)
+
+  a = state["th"]
+  for j, s in enumerate(spokes):
+    aj = a + j * np.pi / 3
+    s.set_data([0, 0.95 * np.cos(aj)], [0, 0.95 * np.sin(aj)])
+  marker.set_data(
+      [0.45 * np.cos(a), np.cos(a)], [0.45 * np.sin(a), np.sin(a)]
+  )
+
+  t_arr = np.array(T_hist)
+  rpm_arr = np.array(RPM_hist)
+  e_arr = np.array(E_hist)
+
+  l1.set_data(t_arr, rpm_arr)
+  l2.set_data(t_arr, e_arr)
+
+  ax1.set_xlim(max(0, state["t"] - 30.0), max(10.0, state["t"]))
+  ax1.set_ylim(0, max(100, np.max(rpm_arr) * 1.15))
+  ax2.set_xlim(max(0, state["t"] - 30.0), max(10.0, state["t"]))
+  ax2.set_ylim(0, max(50, np.max(e_arr) * 1.15))
+
+  info.set_text(
+      f"t = {state['t']:.1f} s    ω = {state['w']:.1f} rad/s    {rpm:.0f}"
+      f" RPM    Ek = {E:.1f} J"
+  )
+  return spokes + [marker, l1, l2, info, fasetxt]
+
+ani = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
+plt.show()
